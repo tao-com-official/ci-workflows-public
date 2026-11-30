@@ -8,9 +8,17 @@ name: security-review
 # the code review, such as the public SDKs, which call the security-only export in
 # tao-com-official/ci-workflows-public (scripts/export-public.sh). It runs at once on every push.
 #
-# Fails closed, before checking anything out, on a fork's PR and on any run without the Claude
-# token (a Dependabot PR without Dependabot secrets): a maintainer pushes the branch into the repo
-# to get a review.
+# Fails closed, before checking anything out, on a fork's PR and on any other run without the Claude
+# token: a maintainer pushes the branch into the repo to get a review.
+#
+# A Dependabot PR never calls Claude (owner decision of 29 Nov 2026), on any event, with or without
+# a token: it passes when every commit is Dependabot's own and the repo's Dependabot review passed its
+# head (LOW, or a devops member accepted it; read from that review's own runs, never from its status
+# alone), with a meta marked `skipped: dependabot` that the risk gate reads, and fails closed
+# otherwise (the dependabot-only action). Where there is no Dependabot review (the public SDKs), the
+# caller sets `dependabot_approvers`: the status is ignored, and a Dependabot PR passes only with a
+# current approval of its head from a member of those teams and a clean `dependencies` (osv) scan of
+# the head.
 #
 # Staged gate: the security review runs once the code review of the head SHA has no open Important
 # findings, or at once when the PR has the label `ai:security-now` or its path floor is High.
@@ -20,7 +28,13 @@ name: security-review
 #
 # Findings post as inline threads that start with <!-- ai-review:security --> and
 # **Security (S1 · …):**. The risk gate counts a Security thread resolved by the author, or by
-# someone outside the trusted teams, as open. Fixed ones are resolved by the resolve job below.
+# someone outside the trusted teams, as open. The review never resolves a thread: a person does.
+# The meta artifact (`ai-review-security-meta-<head sha>`) records the model the review ran with and
+# the PR and base commit it reviewed (v0.6.0): the risk gate (v0.4.0) merges a High or Critical PR only
+# on a clean review by claude-opus-5-5 for that PR and base, so every tier runs `model` unless a caller
+# sets `model_low`, and a Low PR that funds-safety finds Critical is reviewed too.
+# Effort is the `effort` input on every tier (default medium); empty is the ai-review action's
+# tier-based default (medium on Low, high otherwise).
 # The prompt (Appendix B) and the appsec checklists ship in the ai-review action.
 
 on:
@@ -28,10 +42,30 @@ on:
     inputs:
       dependabot_ready_checks:
         description: >-
-          Pass vars.DEPENDABOT_READY_CHECKS. A Dependabot-only dependency PR passes this check without
-          Claude only when that list names `security-review / review` and the head's `Dependabot review` status is
-          success, the same rule as the app's dependabot-review.yml. Empty (the default): the AI
-          review runs on Dependabot PRs as on any other.
+          Unused since the Dependabot PR change (owner decision of 29 Nov 2026): a Dependabot PR never
+          calls Claude, whatever this says, and passes on its Dependabot review alone. Still declared
+          so a caller that passes vars.DEPENDABOT_READY_CHECKS keeps working.
+        type: string
+        default: ''
+      dependabot_approvers:
+        description: >-
+          For repos with no Dependabot review (the public SDKs; owner decision of 29 Nov 2026): team slugs,
+          comma-separated (e.g. devops). The `Dependabot review` status is then ignored: a Dependabot PR
+          passes, with no model, only when a member of one of them approved its current head and the
+          head's `dependencies` scan (from `scans_workflow`) is clean; otherwise it fails closed. Needs
+          ci-reader-app-client-id and the ci-reader-app-private-key secret to read the teams. Empty (the
+          default): a Dependabot PR passes only on its Dependabot review.
+        type: string
+        default: ''
+      scans_workflow:
+        description: >-
+          The caller workflow file that runs security-scans' `dependencies` job, for dependabot_approvers.
+        type: string
+        default: .github/workflows/security-scans.yml
+      ci-reader-app-client-id:
+        description: >-
+          Client ID of the CI reader app (Members: read), for dependabot_approvers. Pass
+          `vars.CI_READER_APP_CLIENT_ID`.
         type: string
         default: ''
       # Standalone: for callers that don't run the code review (the public SDKs). The security
@@ -61,14 +95,30 @@ on:
         description: The label that starts the security review before the code review is clean.
         type: string
         default: ai:security-now
+      review_label:
+        description: >-
+          The code review's review_label (asks for a fresh review). Unused since a Dependabot PR never
+          calls Claude, labelled or not; still declared so a caller that passes it keeps working.
+        type: string
+        default: ai:review
       model:
         description: The model on Medium and High tier PRs (and when the tier is unknown).
         type: string
         default: claude-opus-5-5
       model_low:
-        description: The model on Low tier PRs.
+        description: >-
+          The model on Low path-floor PRs; empty (the default since v0.6.0) means `model` on every tier.
+          The risk gate (v0.4.0) clears a High or Critical PR only on a review by claude-opus-5-5, and a
+          Low path floor can still be High (the classifier) or Critical (funds-safety), so a review by
+          another model can't clear it.
         type: string
-        default: claude-sonnet-5-5
+        default: ''
+      effort:
+        description: >-
+          Claude's effort at every tier; empty restores the action's tier-based default (medium on Low,
+          high otherwise).
+        type: string
+        default: medium
       server_paths:
         description: Newline-separated globs of server code. The backend checklist applies only to these.
         type: string
@@ -96,13 +146,32 @@ on:
           other non-human actor, so a PR opened by an app no one listed gets no review (a red check).
         type: string
         default: dependabot[bot]
+      dependabot_review_workflow:
+        description: >-
+          The repo's Dependabot review caller file. A Dependabot PR's `Dependabot review` status counts
+          only when a schedule or workflow_dispatch run of this file on the default branch backs it (its
+          result for the head, or its Accept job's log); otherwise the check fails closed.
+        type: string
+        default: .github/workflows/dependabot-review.yml
       runs_on:
         type: string
         default: ubuntu-24.04
     secrets:
-      # Not `required`, so a run without it (a fork's PR, a Dependabot PR without Dependabot secrets)
-      # reaches the gate and fails with a reason instead of a bare startup error.
+      # Not `required`, so a run without it (a fork's PR) reaches the gate and fails with a reason
+      # instead of a bare startup error, and a Dependabot PR, which never uses it, passes or fails on its
+      # Dependabot review.
       CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      # Optional. A second Claude OAuth token, on another org: when CLAUDE_CODE_OAUTH_TOKEN is refused
+      # by a rate, usage or spend limit or its credential is refused, the retries use this one; a 500
+      # or an outage retries CLAUDE_CODE_OAUTH_TOKEN, with waits, as does a run without it. See the
+      # ai-review action.
+      CLAUDE_CODE_OAUTH_TOKEN_2:
+        required: false
+      # For dependabot_approvers only: the CI reader app's key, seen only by the step that mints a token
+      # to read the teams. A Dependabot run (and its re-runs) gets Dependabot secrets only, so it must be
+      # a Dependabot secret too.
+      ci-reader-app-private-key:
         required: false
     outputs:
       ran:
@@ -136,6 +205,7 @@ jobs:
       contents: read
       pull-requests: write
       actions: read
+      statuses: read # the Dependabot step reads the head's `Dependabot review` status
     outputs:
       pr: ${{ steps.pr.outputs.number }}
       ran: ${{ steps.gate.outputs.run }}
@@ -154,30 +224,68 @@ jobs:
           LABEL: ${{ inputs.label }}
         run: |
           set -euo pipefail
+          # gh, retried when GitHub answers 5xx or times out: 3 tries, 5s then 15s apart. A 4xx, or the last
+          # failure, fails as before. A call's output is released only once it has finished, so a retry never
+          # doubles a paginated answer.
+          gh_retry() {
+            local out err rc delay
+            out=$(mktemp); err=$(mktemp)
+            for delay in 5 15 0; do
+              rc=0
+              gh "$@" > "$out" 2> "$err" || rc=$?
+              if [ "$rc" -eq 0 ] || [ "$delay" -eq 0 ] || grep -qE 'HTTP 4[0-9]{2}' "$err" \
+                 || ! grep -qE 'HTTP 5[0-9]{2}|[Tt]ime[d ]*out|connection reset|unexpected EOF|deadline exceeded' "$err"; then break; fi
+              echo "::warning::gh $1 hit a transient GitHub error ($(head -n 1 "$err")); retrying in ${delay}s." >&2
+              sleep "$delay"
+            done
+            cat "$out"; cat "$err" >&2
+            rm -f "$out" "$err"
+            return "$rc"
+          }
           if [ -z "$NUMBER" ]; then echo "number=" >> "$GITHUB_OUTPUT"; exit 0; fi
-          gh pr view "$NUMBER" -R "$REPO" --json headRefOid,labels,isCrossRepository > pr.json
+          gh_retry pr view "$NUMBER" -R "$REPO" --json headRefOid,labels,isCrossRepository > pr.json
           {
             echo "number=$NUMBER"
             echo "head_sha=$(jq -r .headRefOid pr.json)"
+            # The base commit the meta is stamped with (v0.6.0), read from GitHub like the head; the risk
+            # gate reads only a meta for its own PR and base.
+            echo "base_sha=$(gh_retry api "repos/$REPO/pulls/$NUMBER" -q .base.sha)"
             echo "cross_repo=$(jq -r .isCrossRepository pr.json)"
             echo "labelled=$(jq -r --arg l "$LABEL" '[.labels[].name] | index($l) != null' pr.json)"
           } >> "$GITHUB_OUTPUT"
           rm -f pr.json
 
-      # A Dependabot PR that changes only dependency files is left to the repo's own Dependabot
-      # review, as in the code review. The label or "@claude review this" still runs this one.
-      - name: Dependabot-only dependency PR?
-        id: dependabot
+      # Only with dependabot_approvers: a token that reads those teams' members, org-scoped and limited
+      # to that, as in risk-gate. Without the app (or when minting fails) nobody's approval counts.
+      - name: Mint a token to read the Dependabot approvers
+        id: team-token
         if: >-
-          github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' &&
-          inputs.dependabot_ready_checks != '' &&
-          steps.pr.outputs.labelled != 'true'
-        uses: tao-com-official/ci-workflows-public/.github/actions/dependabot-only@f387e8af0776130d06e4544afb352d7622aee810 # exported from ci-workflows security-review-v0.3.6
+          github.event_name != 'merge_group' && steps.pr.outputs.number != '' &&
+          inputs.dependabot_approvers != '' && inputs.ci-reader-app-client-id != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.ci-reader-app-client-id }}
+          private-key: ${{ secrets.ci-reader-app-private-key }}
+          owner: ${{ github.repository_owner }}
+          permission-members: read
+
+      # A Dependabot PR never calls Claude, on any event (a push, either label, a comment, a re-run by a
+      # person): the author is read from the PR through the API, never from github.actor. The gate
+      # below passes it when the head's `Dependabot review` status is success (or, with
+      # dependabot_approvers, a team member approved the head and its dependencies scan is clean) and
+      # fails it otherwise.
+      - name: Dependabot PR?
+        id: dependabot
+        if: github.event_name != 'merge_group' && steps.pr.outputs.number != ''
+        uses: tao-com-official/ci-workflows-public/.github/actions/dependabot-only@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.7.0
         with:
           pr: ${{ steps.pr.outputs.number }}
           github_token: ${{ github.token }}
-          check: security-review / review
-          ready_checks: ${{ inputs.dependabot_ready_checks }}
+          review_workflow: ${{ inputs.dependabot_review_workflow }}
+          fallback_approvers: ${{ inputs.dependabot_approvers }}
+          team_token: ${{ steps.team-token.outputs.token }}
+          scans_workflow: ${{ inputs.scans_workflow }}
 
       # The classifier's verdict for the head SHA, read only where a Low result could skip this
       # review: a push whose code review passed on the head with no Important findings, on a Low
@@ -191,11 +299,12 @@ jobs:
           github.event_name == 'pull_request' && inputs.review_tier == 'Low' &&
           inputs.review_result == 'success' && inputs.review_commit_sha == steps.pr.outputs.head_sha &&
           inputs.review_important == '0' && steps.pr.outputs.labelled != 'true' &&
-          steps.dependabot.outputs.only != 'true'
+          steps.dependabot.outputs.dependabot != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ steps.pr.outputs.head_sha }}
+          PR: ${{ steps.pr.outputs.number }}
           WAIT_SECONDS: '120'
         run: |
           set -uo pipefail
@@ -218,6 +327,30 @@ jobs:
             echo "Couldn't read the classifier verdict for ${SHA:0:7}; the security review runs."
           fi
           rm -rf verdict verdict.zip
+          # Low paths and a Low classifier can still be Critical: a funds-safety or dependencies finding
+          # (risk-gate v0.4.0 then needs this review). Skip only when both verdicts for this PR's head
+          # are there and block nothing; a finding, or no verdict yet, runs the review.
+          if [ "$low" = true ]; then
+            for check in funds-safety dependencies; do
+              furl=""
+              for _ in $(seq 0 15 "$WAIT_SECONDS"); do
+                furl=$(gh api "repos/$REPO/actions/artifacts?name=funds-safety-verdict-$check-$SHA&per_page=100" \
+                  -q "[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id and .workflow_run.head_sha == \"$SHA\")][0].archive_download_url // \"\"") || furl=""
+                [ -n "$furl" ] && break
+                sleep 15
+              done
+              if [ -z "$furl" ]; then
+                echo "No $check verdict for ${SHA:0:7} after ${WAIT_SECONDS}s; the security review runs."
+                low=false
+              elif ! { gh api "$furl" > funds.zip && unzip -o -q funds.zip -d funds \
+                       && jq -e --argjson pr "$PR" '.pr == $pr and (.blocking | length) == 0' funds/funds-safety-verdict.json > /dev/null; }; then
+                echo "$check blocks something on ${SHA:0:7} (or its verdict isn't this PR's): Critical, so the security review runs."
+                low=false
+              fi
+              rm -rf funds funds.zip
+              [ "$low" = true ] || break
+            done
+          fi
           echo "low=$low" >> "$GITHUB_OUTPUT"
 
       # Decides from env alone (tests/security-review.test.mjs runs this block). Exit 1 is the
@@ -238,7 +371,9 @@ jobs:
           STANDALONE: ${{ inputs.standalone }}
           CROSS_REPO: ${{ steps.pr.outputs.cross_repo }}
           HAS_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
-          DEPENDABOT_ONLY: ${{ steps.dependabot.outputs.only }}
+          DEPENDABOT: ${{ steps.dependabot.outputs.dependabot }}
+          DEPENDABOT_PASS: ${{ steps.dependabot.outputs.pass }}
+          DEPENDABOT_HEAD: ${{ steps.dependabot.outputs.head_sha }}
           DEPENDABOT_WHY: ${{ steps.dependabot.outputs.why }}
           CLASSIFIER_LOW: ${{ steps.classifier.outputs.low }}
         run: |
@@ -255,13 +390,22 @@ jobs:
             echo "::error title=No security review on a fork's pull request::A maintainer must read the diff (especially .github/), push this branch into this repository and open a pull request from it; that one gets the security review."
             exit 1
           fi
-          # Dependabot's own dependency PRs are reviewed by the repo's Dependabot review; checked
-          # before the token, since a Dependabot run may have no Dependabot secrets.
-          if [ "$EVENT" = pull_request ] && [ "$LABELLED" != true ] && [ "${DEPENDABOT_ONLY:-}" = true ]; then
-            pass "Left to the Dependabot review: Dependabot-only PR, dependency files only (${DEPENDABOT_WHY:-checked}). See the \`Dependabot review\` status; \`@claude review this\` or the label $LABEL runs an AI security review."
+          # A Dependabot PR never calls Claude, on any event and whatever its labels: the repo's
+          # Dependabot review decides. Checked before the token, which a Dependabot run may not have.
+          if [ "${DEPENDABOT:-}" = true ]; then
+            if [ "${DEPENDABOT_PASS:-}" = true ] && [ "${DEPENDABOT_HEAD:-}" != "$HEAD_SHA" ]; then
+              echo "::error title=Dependabot PR: the head moved::The Dependabot review was read on ${DEPENDABOT_HEAD:0:7}, but the head is ${HEAD_SHA:0:7}. The run for the new head decides."
+              exit 1
+            fi
+            if [ "${DEPENDABOT_PASS:-}" = true ]; then
+              echo "dependabot=true" >> "$GITHUB_OUTPUT"
+              pass "Left to the Dependabot review: ${DEPENDABOT_WHY:-passed}. The AI security review doesn't run on Dependabot PRs."
+            fi
+            echo "::error title=Dependabot PR: waiting for the Dependabot review::${DEPENDABOT_WHY:-no Dependabot review}."
+            exit 1
           fi
           if [ "$HAS_TOKEN" != true ]; then
-            echo "::error title=No security review without the Claude token::This run has no CLAUDE_CODE_OAUTH_TOKEN, as on a pull request from a fork or a Dependabot PR without Dependabot secrets. A maintainer must push the branch into this repository (or re-run it there) to get a security review."
+            echo "::error title=No security review without the Claude token::This run has no CLAUDE_CODE_OAUTH_TOKEN, as on a pull request from a fork. A maintainer must push the branch into this repository (or re-run it there) to get a security review."
             exit 1
           fi
           why=""
@@ -292,6 +436,32 @@ jobs:
           echo "::error title=Waits for the code review to pass::The security review hasn't run: $wait. It runs once the code review has no open Important findings, or at once if someone adds the label $LABEL."
           exit 1
 
+      # The meta the risk gate reads for a Dependabot PR whose Dependabot review passed: marked
+      # `skipped: dependabot`, stamped with the head, the PR and its base from GitHub (Find the PR), no
+      # model. The gate (v0.6.0) honours it only for a Dependabot PR, and on High and Critical then asks
+      # for a critical approver instead of a clean AI security review.
+      - name: Record the Dependabot review in the security meta
+        if: steps.gate.outputs.dependabot == 'true'
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          PR: ${{ steps.pr.outputs.number }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "::error::No PR number, head or base commit to stamp the meta with."; exit 1; }
+          jq -n --arg head "$HEAD_SHA" --argjson pr "$PR" --arg base "$BASE_SHA" \
+            '{skipped: "dependabot", commit_id: $head, pr: $pr, base_sha: $base, model: null, important: 0, nits: 0, coverage: "none", open: []}' > security-meta.json
+
+      - name: Upload the Dependabot security meta
+        if: steps.gate.outputs.dependabot == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-review-security-meta-${{ steps.pr.outputs.head_sha }}
+          path: security-meta.json
+          overwrite: true
+          retention-days: 90
+
       - name: Checkout PR head
         if: steps.gate.outputs.run == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -308,10 +478,29 @@ jobs:
           PR: ${{ steps.pr.outputs.number }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           CONVENTIONS_DIR: ${{ inputs.conventions_dir }}
           MARKER: '<!-- ai-review:security -->'
         run: |
           set -euo pipefail
+          # gh, retried when GitHub answers 5xx or times out: 3 tries, 5s then 15s apart. A 4xx, or the last
+          # failure, fails as before. A call's output is released only once it has finished, so a retry never
+          # doubles a paginated answer.
+          gh_retry() {
+            local out err rc delay
+            out=$(mktemp); err=$(mktemp)
+            for delay in 5 15 0; do
+              rc=0
+              gh "$@" > "$out" 2> "$err" || rc=$?
+              if [ "$rc" -eq 0 ] || [ "$delay" -eq 0 ] || grep -qE 'HTTP 4[0-9]{2}' "$err" \
+                 || ! grep -qE 'HTTP 5[0-9]{2}|[Tt]ime[d ]*out|connection reset|unexpected EOF|deadline exceeded' "$err"; then break; fi
+              echo "::warning::gh $1 hit a transient GitHub error ($(head -n 1 "$err")); retrying in ${delay}s." >&2
+              sleep "$delay"
+            done
+            cat "$out"; cat "$err" >&2
+            rm -f "$out" "$err"
+            return "$rc"
+          }
           # Nothing the PR committed may pose as an input or an output, or as Claude's settings.
           rm -rf review-context pr-diff.txt full.diff since.diff pr-description.md diff-info.json \
                  security-body.md security-comments.json security-fixed.json security-meta.json security.json \
@@ -324,7 +513,7 @@ jobs:
 
           # Earlier rounds of THIS reviewer only, found by the marker, never by the bot's login.
           bot='github-actions[bot]'
-          gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
+          gh_retry api --paginate "repos/$REPO/pulls/$PR/reviews" \
             -q "[.[] | select(.user.login == \"$bot\" and (.body | startswith(\"$MARKER\")))] | .[] | [.id, .commit_id] | @tsv" > earlier-reviews.tsv
           rounds=$(wc -l < earlier-reviews.tsv | tr -d ' ')
           last_sha=$(tail -n 1 earlier-reviews.tsv | cut -f2)
@@ -333,17 +522,19 @@ jobs:
           # Any workflow run in the repo can upload an artifact with this name, so trust only one
           # uploaded by a run from this repo (not a fork) for that same SHA, or by a default-branch
           # run ("@claude review this" runs main's own workflow).
-          default_branch=$(gh api "repos/$REPO" -q .default_branch)
+          default_branch=$(gh_retry api "repos/$REPO" -q .default_branch)
           prev_meta() {
             local art
-            art=$(gh api "repos/$REPO/actions/artifacts?name=ai-review-security-meta-$1&per_page=100" \
+            art=$(gh_retry api "repos/$REPO/actions/artifacts?name=ai-review-security-meta-$1&per_page=100" \
               -q "[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id and (.workflow_run.head_sha == \"$1\" or .workflow_run.head_branch == \"$default_branch\"))][0].archive_download_url // \"\"")
-            [ -n "$art" ] && gh api "$art" > prev-meta.zip 2>/dev/null && unzip -o -q prev-meta.zip -d prev-meta
+            [ -n "$art" ] && gh_retry api "$art" > prev-meta.zip 2>/dev/null && unzip -o -q prev-meta.zip -d prev-meta
           }
 
           # A re-run on a head SHA this reviewer already covered (a label added, a re-run) reuses
-          # that review instead of posting another.
-          if [ -n "$last_sha" ] && [ "$last_sha" = "$HEAD_SHA" ] && prev_meta "$HEAD_SHA"; then
+          # that review instead of posting another, unless it was stamped for another PR or base (a
+          # retarget): the risk gate reads only a meta for this PR and its current base.
+          if [ -n "$last_sha" ] && [ "$last_sha" = "$HEAD_SHA" ] && prev_meta "$HEAD_SHA" \
+             && jq -e --argjson pr "$PR" --arg base "$BASE_SHA" '.pr == $pr and .base_sha == $base' prev-meta/security-meta.json > /dev/null; then
             cp prev-meta/security-meta.json security-meta.json
             rm -rf prev-meta prev-meta.zip
             echo "Security review of ${HEAD_SHA:0:7} already posted; reusing it."
@@ -352,12 +543,12 @@ jobs:
           fi
           echo "reuse=false" >> "$GITHUB_OUTPUT"
 
-          gh pr diff "$PR" -R "$REPO" > full.diff
-          gh pr view "$PR" -R "$REPO" --json title,body -q '"## " + .title + "\n\n" + (.body // "")' > pr-description.md
+          gh_retry pr diff "$PR" -R "$REPO" > full.diff
+          gh_retry pr view "$PR" -R "$REPO" --json title,body -q '"## " + .title + "\n\n" + (.body // "")' > pr-description.md
 
           # Rules come from the base branch, never the PR, so a PR can't rewrite the rules it's
           # reviewed against. The checkout keeps no credentials, so pass them here only.
-          base_ref=$(gh pr view "$PR" -R "$REPO" --json baseRefName -q .baseRefName)
+          base_ref=$(gh_retry pr view "$PR" -R "$REPO" --json baseRefName -q .baseRefName)
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             fetch --no-tags --depth=1 "https://github.com/${REPO}.git" "$base_ref"
@@ -372,7 +563,7 @@ jobs:
           git show FETCH_HEAD:.github/risk.yml > risk.yml 2>/dev/null || rm -f risk.yml
 
           # Inline findings already posted, as `[comment-id] path:line — first line`.
-          gh api --paginate "repos/$REPO/pulls/$PR/comments" \
+          gh_retry api --paginate "repos/$REPO/pulls/$PR/comments" \
             -q ".[] | select(.user.login == \"$bot\" and .in_reply_to_id == null and (.body | startswith(\"$MARKER\"))) | \"- [\(.id)] \(.path):\(.line // .original_line) — \(.body | split(\"\n\")[1] // \"\" | .[0:300])\"" \
             > review-context/already-raised.md
           # Hardening notes (summary only) from the last round's meta, so they stay listed.
@@ -384,7 +575,7 @@ jobs:
 
           : > since.diff
           if [ -n "$last_sha" ] && [ "$last_sha" != "$HEAD_SHA" ]; then
-            gh api "repos/$REPO/compare/$last_sha...$HEAD_SHA" -H 'Accept: application/vnd.github.diff' \
+            gh_retry api "repos/$REPO/compare/$last_sha...$HEAD_SHA" -H 'Accept: application/vnd.github.diff' \
               > since.full.diff 2>/dev/null || : > since.full.diff
             head -c 200000 since.full.diff > since.diff
             rm -f since.full.diff
@@ -409,8 +600,26 @@ jobs:
           DEBOUNCE_SECONDS: ${{ inputs.debounce_seconds }}
         run: |
           set -euo pipefail
+          # gh, retried when GitHub answers 5xx or times out: 3 tries, 5s then 15s apart. A 4xx, or the last
+          # failure, fails as before. A call's output is released only once it has finished, so a retry never
+          # doubles a paginated answer.
+          gh_retry() {
+            local out err rc delay
+            out=$(mktemp); err=$(mktemp)
+            for delay in 5 15 0; do
+              rc=0
+              gh "$@" > "$out" 2> "$err" || rc=$?
+              if [ "$rc" -eq 0 ] || [ "$delay" -eq 0 ] || grep -qE 'HTTP 4[0-9]{2}' "$err" \
+                 || ! grep -qE 'HTTP 5[0-9]{2}|[Tt]ime[d ]*out|connection reset|unexpected EOF|deadline exceeded' "$err"; then break; fi
+              echo "::warning::gh $1 hit a transient GitHub error ($(head -n 1 "$err")); retrying in ${delay}s." >&2
+              sleep "$delay"
+            done
+            cat "$out"; cat "$err" >&2
+            rm -f "$out" "$err"
+            return "$rc"
+          }
           sleep "$DEBOUNCE_SECONDS"
-          head=$(gh pr view "$PR" -R "$REPO" --json headRefOid -q .headRefOid)
+          head=$(gh_retry pr view "$PR" -R "$REPO" --json headRefOid -q .headRefOid)
           if [ "$head" != "$HEAD_SHA" ]; then
             echo "::error title=Replaced by a newer push::The head moved from ${HEAD_SHA:0:7} to ${head:0:7} while this run waited, so it stops before the AI. The run for ${head:0:7} reviews it."
             exit 1
@@ -419,7 +628,7 @@ jobs:
       - name: Security review
         id: review
         if: steps.gate.outputs.run == 'true' && steps.fetch.outputs.reuse == 'false'
-        uses: tao-com-official/ci-workflows-public/.github/actions/security-review@f387e8af0776130d06e4544afb352d7622aee810 # exported from ci-workflows security-review-v0.3.6
+        uses: tao-com-official/ci-workflows-public/.github/actions/security-review@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.7.0
         with:
           allowed_bots: ${{ inputs.allowed_bots }}
           reviewer: security
@@ -435,10 +644,31 @@ jobs:
           skip_paths: ${{ inputs.skip_paths }}
           server_paths: ${{ inputs.server_paths }}
           risk_file: ${{ hashFiles('risk.yml') != '' && 'risk.yml' || '' }}
-          # Sonnet on Low tier PRs, Opus otherwise (and when the tier is unknown).
+          # model_low (when set) on Low tier PRs, `model` otherwise (and when the tier is unknown).
           model: ${{ inputs.review_tier == 'Low' && inputs.model_low || inputs.model }}
+          # Medium effort on every tier unless a caller changes the `effort` input; empty is the action's
+          # tier-based default (medium on Low, high otherwise).
+          effort: ${{ inputs.effort }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_code_oauth_token_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           github_token: ${{ github.token }}
+
+      # The model the review ran with, from the action (the --model it passed), and the PR and base
+      # commit it reviewed, from GitHub (the Find the PR step), never from the model's or the PR's
+      # files (v0.6.0). The risk gate clears High and Critical only on claude-opus-5-5, and reads only
+      # a meta for its own PR and base: another PR with the same head can't lend it one.
+      - name: Record the model, PR and base in the security meta
+        if: steps.gate.outputs.run == 'true' && steps.fetch.outputs.reuse == 'false'
+        env:
+          MODEL: ${{ steps.review.outputs.model }}
+          PR: ${{ steps.pr.outputs.number }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$MODEL" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || { echo "::error::The review action reported no model ('$MODEL')."; exit 1; }
+          [[ "$PR" =~ ^[0-9]+$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::No PR number or base commit to stamp the meta with."; exit 1; }
+          jq --arg model "$MODEL" --argjson pr "$PR" --arg base "$BASE_SHA" '. + {model: $model, pr: $pr, base_sha: $base}' security-meta.json > security-meta.tmp
+          mv security-meta.tmp security-meta.json
 
       - name: Read the security meta
         id: meta
@@ -446,7 +676,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "findings=$(jq -r .important security-meta.json)" >> "$GITHUB_OUTPUT"
-          jq -c '{round, important, nits, coverage}' security-meta.json
+          jq -c '{round, important, nits, coverage, model, pr, base_sha}' security-meta.json
 
       # Keyed by head SHA, for the next round and for metrics. Only workflows can write artifacts.
       - name: Upload the security meta
@@ -474,7 +704,7 @@ jobs:
           fi
           echo "Posted: $(jq -r '.body | split("\n")[1]' security.json)"
 
-      # Resolving happens in its own job, so the AI step never holds a token that can resolve threads.
+      # Noting happens in its own job, so the AI step never holds a token that can write to the PR.
       - name: Keep the fixed findings for the resolve job
         if: steps.gate.outputs.run == 'true' && steps.fetch.outputs.reuse == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -483,15 +713,17 @@ jobs:
           path: security-fixed.json
           retention-days: 1
 
-  # Resolves the Security threads the review confirmed fixed. Only unresolved threads this reviewer
-  # opened (found by the marker) are touched. No AI, no PR code checked out.
+  # The review's list of earlier findings it thinks are fixed is a proposal, never a decision
+  # (Phase 2.2): this job replies once on each such Security thread and leaves it open for a person on
+  # the trusted teams to resolve. Only unresolved threads this reviewer opened (found by the marker)
+  # are touched. No AI, no PR code checked out. It resolves nothing, so it no longer needs
+  # contents: write. The job id is kept so callers' check names don't change.
   resolve-fixed-threads:
     needs: review
     if: needs.review.result == 'success' && needs.review.outputs.ran == 'true' && needs.review.outputs.reused == 'false'
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 5
     permissions:
-      contents: write
       pull-requests: write
     steps:
       - name: Get the fixed findings
@@ -499,7 +731,7 @@ jobs:
         with:
           name: ai-review-security-fixed
 
-      - name: Resolve fixed threads
+      - name: Note the threads the review reports fixed
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ needs.review.outputs.pr }}
@@ -507,17 +739,35 @@ jobs:
           MARKER: '<!-- ai-review:security -->'
         run: |
           set -euo pipefail
+          # gh, retried when GitHub answers 5xx or times out: 3 tries, 5s then 15s apart. A 4xx, or the last
+          # failure, fails as before. A call's output is released only once it has finished, so a retry never
+          # doubles a paginated answer.
+          gh_retry() {
+            local out err rc delay
+            out=$(mktemp); err=$(mktemp)
+            for delay in 5 15 0; do
+              rc=0
+              gh "$@" > "$out" 2> "$err" || rc=$?
+              if [ "$rc" -eq 0 ] || [ "$delay" -eq 0 ] || grep -qE 'HTTP 4[0-9]{2}' "$err" \
+                 || ! grep -qE 'HTTP 5[0-9]{2}|[Tt]ime[d ]*out|connection reset|unexpected EOF|deadline exceeded' "$err"; then break; fi
+              echo "::warning::gh $1 hit a transient GitHub error ($(head -n 1 "$err")); retrying in ${delay}s." >&2
+              sleep "$delay"
+            done
+            cat "$out"; cat "$err" >&2
+            rm -f "$out" "$err"
+            return "$rc"
+          }
           jq -e 'type == "array"' security-fixed.json >/dev/null || { echo "security-fixed.json is not an array."; exit 0; }
           if [ "$(jq length security-fixed.json)" -eq 0 ]; then echo "Nothing confirmed fixed."; exit 0; fi
           # The GraphQL $variables must reach gh unexpanded, hence the single quotes.
           # shellcheck disable=SC2016
-          gh api graphql --paginate -f owner="${REPO%/*}" -f name="${REPO#*/}" -F pr="$PR" -f query='
+          gh_retry api graphql --paginate -f owner="${REPO%/*}" -f name="${REPO#*/}" -F pr="$PR" -f query='
             query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $pr) {
                   reviewThreads(first: 100, after: $endCursor) {
                     pageInfo { hasNextPage endCursor }
-                    nodes { id isResolved comments(first: 1) { nodes { databaseId body author { login } } } }
+                    nodes { id isResolved comments(first: 1) { nodes { databaseId body author { login } } } replies: comments(last: 50) { nodes { body } } }
                   }
                 }
               }
@@ -525,15 +775,19 @@ jobs:
             --jq ".data.repository.pullRequest.reviewThreads.nodes[]
               | select((.isResolved | not) and .comments.nodes[0].author.login == \"github-actions\"
                        and (.comments.nodes[0].body | startswith(\"$MARKER\")))
-              | \"\(.comments.nodes[0].databaseId) \(.id)\"" > open-threads.txt \
+              | \"\(.comments.nodes[0].databaseId) \(.id) \(any(.replies.nodes[]; .body | startswith(\"<!-- ai-review:fixed -->\")))\"" > open-threads.txt \
             || { echo "::error::Could not list the review threads."; exit 1; }
+          # The model only proposes: a thread stays open until a person on the trusted teams resolves it
+          # (Phase 2.2). The risk gate counts a thread resolved by the author, an outsider or a bot as
+          # open. Each thread gets one note, the first round the review calls it fixed.
+          note='<!-- ai-review:fixed -->
+          The latest review no longer reports this. It stays open until someone on the trusted teams checks the fix and resolves it: the AI does not decide what is fixed.'
           jq -r 'map(tostring) | unique | .[]' security-fixed.json | while read -r cid; do
             [[ "$cid" =~ ^[0-9]+$ ]] || continue
-            tid=$(awk -v c="$cid" '$1 == c { print $2 }' open-threads.txt)
-            [ -n "$tid" ] || continue
-            # shellcheck disable=SC2016
-            gh api graphql -f id="$tid" \
-              -f query='mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }' >/dev/null \
-              || { echo "::error::Could not resolve the thread for comment $cid."; exit 1; }
-            echo "Resolved the thread for comment $cid."
+            line=$(awk -v c="$cid" '$1 == c { print $2, $3 }' open-threads.txt)
+            [ -n "$line" ] || continue
+            if [ "${line#* }" = true ]; then echo "Comment $cid already has the note."; continue; fi
+            gh api "repos/$REPO/pulls/$PR/comments/$cid/replies" --method POST -f body="$note" >/dev/null \
+              || { echo "::error::Could not reply to comment $cid."; exit 1; }
+            echo "Noted comment $cid as reported fixed; left open for a person."
           done

@@ -5,14 +5,36 @@ name: security-scans
 # Semgrep pinned by image digest. web-app keeps its bun-audit job in its own repo.
 #
 # Callers use one job named `security-scans`, so the checks are `security-scans / gitleaks`,
-# `security-scans / semgrep`, `security-scans / osv`, `security-scans / funds-safety` and
-# `security-scans / dependencies` in every repo.
+# `security-scans / semgrep`, `security-scans / osv`, `security-scans / funds-safety`,
+# `security-scans / dependencies` and `security-scans / agent-files` in every repo.
+#
+# agent-files: what agents and the AI reviewers read (AGENTS.md, CLAUDE.md, REVIEW.md, .claude/,
+# .agents/) changes in its own PR, never inside a feature, so each change gets its own review.
 #
 # funds-safety and dependencies (v0.2.0) look for changes that could steal or redirect user funds:
 # tao Semgrep rules, address and sensitive-file checks on the diff, new LavaMoat powers, and a
 # lockfile guard. They read the repo's .github/funds-safety.json from the BASE commit, judge only what
 # the change introduces, and need `pull-requests: read` from the caller to look up approvals. OSV runs as a plain job
 # rather than through google's reusable workflow, which would add a third level to the check name.
+#
+# Severity cut-offs (v0.5.0, decision of 19 Nov 2026), in the scan-cutoffs action: Semgrep runs a rule
+# snapshot pinned by commit and blocks on ERROR findings plus an always-block list (bidirectional
+# characters, mutable action tags); OSV blocks a new advisory that is Critical (CVSS 9.0+), or High
+# (7.0+) with a fixed version, and lists the rest as warnings. The dependency age rule is unchanged:
+# 7 days for every package, transitive and security fixes included, with the approver override.
+#
+# Report-only (v0.7.0, input funds_safety_report_only): funds-safety and dependencies run the same
+# rules and upload the same verdicts, but a blocking finding no longer fails the job; only a crash
+# (no verdict written) does. For repos whose `risk-gate / gate` enforces (risk-gate v0.4.0): the gate
+# reads the verdicts, makes the PR Critical and decides who approves, so the two checks can leave the
+# required checks. Approvals then change nothing here, so rerun-on-review does nothing.
+#
+# On pull_request_review (v0.4.0) none of the scans run. A review starts a new workflow run, and its
+# passing checks never replaced the PR run's failing `security-scans / funds-safety`: the PR stayed
+# blocked (tao.com-api#1587). rerun-on-review re-runs jobs of the PR's own pull_request run instead,
+# whose new attempt replaces their results in the same check suite. Since v0.4.1 only the two jobs
+# that read approvals (dependencies, then funds-safety) are re-run, not all six. It needs `actions: write`, which the
+# caller's review job grants (callers/security-scans.yml); the scan jobs keep read-only tokens.
 
 on:
   workflow_call:
@@ -29,7 +51,16 @@ on:
           --allow-no-lockfiles
           -r
           ./
+      funds_safety_report_only:
+        description: >-
+          funds-safety and dependencies report blocking findings without failing (the job fails only
+          when the check crashed and wrote no verdict). Their verdict artifacts are uploaded as
+          always. Set it once `risk-gate / gate` enforces (shadow false, risk-gate v0.4.0 or later),
+          which reads those verdicts; then take the two checks out of the required checks.
+        type: boolean
+        default: false
       semgrep_exclude_rules:
+        # An excluded rule doesn't run at all, even one on the always-block list.
         description: Semgrep rule ids to exclude, one per line.
         type: string
         default: |-
@@ -40,6 +71,7 @@ permissions: {}
 jobs:
   gitleaks:
     name: gitleaks
+    if: github.event_name != 'pull_request_review'
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 15
     permissions:
@@ -83,6 +115,7 @@ jobs:
 
   semgrep:
     name: semgrep
+    if: github.event_name != 'pull_request_review'
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 15
     permissions:
@@ -95,24 +128,30 @@ jobs:
         with:
           persist-credentials: false
 
-      # OSS engine and Registry rules; no SEMGREP_APP_TOKEN.
-      - name: Scan
-        env:
-          EXCLUDES: ${{ inputs.semgrep_exclude_rules }}
-        run: |
-          set -eu
-          set -- semgrep scan --config auto --error --quiet
-          for r in $EXCLUDES; do set -- "$@" --exclude-rule "$r"; done
-          "$@"
+      # OSS engine; no SEMGREP_APP_TOKEN. The rules are the registry's `auto` selection read
+      # from semgrep/semgrep-rules (and trailofbits/semgrep-rules) at pinned commits, with the
+      # registry's ids, so they change only when a PR bumps them. ERROR findings and the always-block
+      # rules fail the check; WARNING and INFO are listed in the job summary (security-scans-v0.5.0).
+      - uses: tao-com-official/ci-workflows-public/.github/actions/scan-cutoffs@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-scans-v0.7.0
+        with:
+          scan: semgrep
+          exclude_rules: ${{ inputs.semgrep_exclude_rules }}
 
-  # On a PR or in the merge queue: fails only on advisories the change introduces (base vs head).
-  # On a schedule or manual run: fails on any advisory not accepted in osv-scanner.toml.
+  # On a PR or in the merge queue: judges only the advisories the change introduces (base vs head),
+  # with the severity cut-offs. On a schedule or manual run: fails on any advisory not accepted in
+  # osv-scanner.toml.
   osv:
     name: osv
+    if: github.event_name != 'pull_request_review'
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 20
     permissions:
       contents: read
+    # The job switches between the base and the change with git checkout. A runner with git-lfs installed would then
+    # smudge any Git LFS file that differs between them and fail without credentials (exit 128), as on the PR that moved
+    # tao.com-api's fixtures out of LFS. OSV reads lockfiles and manifests, never LFS content, so the pointers are enough.
+    env:
+      GIT_LFS_SKIP_SMUDGE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,16 +215,34 @@ jobs:
           fi
           exit "$status"
 
+      # osv-reporter works out which advisories the change introduces and prints them; the cut-offs
+      # below judge them from its JSON (security-scans-v0.5.0): Critical (CVSS 9.0+) always blocks, High
+      # (7.0+) blocks when a fixed version exists, the rest warn. The reporter has no severity option.
       - name: Report new advisories
         if: steps.base.outputs.sha != ''
         uses: google/osv-scanner-action/osv-reporter-action@a345acffa64b0eaede81a3d9aae6141214d9c8fc # v2.6.0
         with:
           scan-args: |-
-            --output=results.sarif
+            --output=sarif:results.sarif
+            --output=json:new-advisories.json
             --old=old-results.json
             --new=new-results.json
-            --gh-annotations=true
-            --fail-on-vuln=true
+            --fail-on-vuln=false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.base.outputs.sha != ''
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Apply the severity cut-offs
+        if: steps.base.outputs.sha != ''
+        uses: tao-com-official/ci-workflows-public/.github/actions/scan-cutoffs@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-scans-v0.7.0
+        with:
+          scan: osv
+          results: new-advisories.json
+
+      # A schedule or manual run has no base: every advisory not accepted in osv-scanner.toml fails, as before.
 
       - name: Report all advisories
         if: steps.base.outputs.sha == ''
@@ -201,6 +258,7 @@ jobs:
   # approver from the base branch's .github/funds-safety.json approved this exact head commit.
   funds-safety:
     name: funds-safety
+    if: github.event_name != 'pull_request_review'
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 20
     permissions:
@@ -217,7 +275,7 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
-      # On a PR (or a review of one) the checkout is the merge commit, so its first parent is the base branch as merged
+      # On a PR the checkout is the merge commit, so its first parent is the base branch as merged
       # (pull_request.base.sha can be stale and would blame others' changes on this PR).
       - name: Pick the base to compare with
         id: base
@@ -226,23 +284,65 @@ jobs:
           MQ_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           case "$EVENT" in
-            # A review event checks out the same merge commit, so a caller that re-runs the
-            # scans on pull_request_review (to pick up an approval) is judged the same way.
-            pull_request|pull_request_review) echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT" ;;
+            pull_request) echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT" ;;
             merge_group) echo "sha=$MQ_BASE" >> "$GITHUB_OUTPUT" ;;
             *) echo "sha=" >> "$GITHUB_OUTPUT" ;;
           esac
 
-      - uses: tao-com-official/ci-workflows-public/.github/actions/funds-safety@f387e8af0776130d06e4544afb352d7622aee810 # exported from ci-workflows security-scans-v0.2.2
+      - uses: tao-com-official/ci-workflows-public/.github/actions/funds-safety@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-scans-v0.7.0
+        id: check
+        # Report-only: a blocking finding doesn't fail the job (the step after the upload tells it
+        # from a crash).
+        continue-on-error: ${{ inputs.funds_safety_report_only }}
         with:
           check: funds-safety
           base: ${{ steps.base.outputs.sha }}
           github_token: ${{ github.token }}
 
+      # Which PR and base the verdict is for, from this run's pull_request event (v0.7.0): another PR
+      # with the same head (against another branch, say) uploads a verdict for the same SHA, and the
+      # risk gate reads only the one stamped with its own PR and base.
+      - name: Stamp the verdict with this PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          VERDICT: ${{ runner.temp }}/funds-safety-verdict.json
+          PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -s "$VERDICT" ]; then
+            jq --argjson pr "$PR" --arg base "$BASE_SHA" '. + {pr: $pr, base_sha: $base}' "$VERDICT" > "$VERDICT.tmp" && mv "$VERDICT.tmp" "$VERDICT"
+          fi
+
+      # The risk gate's Critical tier is this job's blocking findings: it reads this artifact from this
+      # run (risk-gate v0.3.0). Rule and path only. Kept on a failure too: that is when it matters.
+      - name: Keep the verdict for the risk gate
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: funds-safety-verdict-funds-safety-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/funds-safety-verdict.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
+
+      # Report-only: the job passes on blocking findings, which the verdict carries to the risk gate,
+      # but not on a crash: without a verdict nothing would say what the change did.
+      - name: Report only, unless the check crashed
+        if: always() && inputs.funds_safety_report_only && steps.check.outcome == 'failure'
+        env:
+          VERDICT: ${{ runner.temp }}/funds-safety-verdict.json
+        run: |
+          if ! jq -e '.blocking | type == "array"' "$VERDICT" > /dev/null 2>&1; then
+            echo "::error title=funds-safety crashed::The check failed without writing a verdict, so the risk gate can't tell what this change does. Re-run this job."
+            exit 1
+          fi
+          echo "::notice title=funds-safety report-only::Blocking findings are reported, not enforced: the risk gate reads them from this run's verdict and decides who approves."
+
   # Every lockfile change listed in the job summary; blocks on non-registry sources, lost or wrong
   # integrity, versions under 7 days old and provenance regressions. GuardDog reports only.
   dependencies:
     name: dependencies
+    if: github.event_name != 'pull_request_review'
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 30
     permissions:
@@ -266,15 +366,253 @@ jobs:
           MQ_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           case "$EVENT" in
-            # A review event checks out the same merge commit, so a caller that re-runs the
-            # scans on pull_request_review (to pick up an approval) is judged the same way.
-            pull_request|pull_request_review) echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT" ;;
+            pull_request) echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT" ;;
             merge_group) echo "sha=$MQ_BASE" >> "$GITHUB_OUTPUT" ;;
             *) echo "sha=" >> "$GITHUB_OUTPUT" ;;
           esac
 
-      - uses: tao-com-official/ci-workflows-public/.github/actions/funds-safety@f387e8af0776130d06e4544afb352d7622aee810 # exported from ci-workflows security-scans-v0.2.2
+      - uses: tao-com-official/ci-workflows-public/.github/actions/funds-safety@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-scans-v0.7.0
+        id: check
+        # Report-only: a blocking finding doesn't fail the job (the step after the upload tells it
+        # from a crash).
+        continue-on-error: ${{ inputs.funds_safety_report_only }}
         with:
           check: dependencies
           base: ${{ steps.base.outputs.sha }}
           github_token: ${{ github.token }}
+
+      # Which PR and base the verdict is for, from this run's pull_request event (v0.7.0): another PR
+      # with the same head (against another branch, say) uploads a verdict for the same SHA, and the
+      # risk gate reads only the one stamped with its own PR and base.
+      - name: Stamp the verdict with this PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          VERDICT: ${{ runner.temp }}/funds-safety-verdict.json
+          PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -s "$VERDICT" ]; then
+            jq --argjson pr "$PR" --arg base "$BASE_SHA" '. + {pr: $pr, base_sha: $base}' "$VERDICT" > "$VERDICT.tmp" && mv "$VERDICT.tmp" "$VERDICT"
+          fi
+
+      # The risk gate's Critical tier is this job's blocking findings: it reads this artifact from this
+      # run (risk-gate v0.3.0). Rule and path only. Kept on a failure too: that is when it matters.
+      - name: Keep the verdict for the risk gate
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: funds-safety-verdict-dependencies-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/funds-safety-verdict.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
+
+      # Report-only: the job passes on blocking findings, which the verdict carries to the risk gate,
+      # but not on a crash: without a verdict nothing would say what the change did.
+      - name: Report only, unless the check crashed
+        if: always() && inputs.funds_safety_report_only && steps.check.outcome == 'failure'
+        env:
+          VERDICT: ${{ runner.temp }}/funds-safety-verdict.json
+        run: |
+          if ! jq -e '.blocking | type == "array"' "$VERDICT" > /dev/null 2>&1; then
+            echo "::error title=dependencies crashed::The check failed without writing a verdict, so the risk gate can't tell what this change does. Re-run this job."
+            exit 1
+          fi
+          echo "::notice title=dependencies report-only::Blocking findings are reported, not enforced: the risk gate reads them from this run's verdict and decides who approves."
+
+  # A PR that changes an agent-instruction file changes nothing else, so the instruction change is
+  # reviewed on its own and never rides in with a feature. Paths under .github/ are CI config (already
+  # High and owned by devops) and are left out. The fe-harness submodule and .gitmodules may change
+  # alongside, as harness bumps do. A merge-queue run passes: each queued PR was checked on its own,
+  # and a group can hold an instruction-only PR next to a code PR.
+  agent-files:
+    name: agent-files
+    if: github.event_name != 'pull_request_review'
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check instruction files change on their own
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            # The checkout is the merge commit, so its first parent is the base branch as merged.
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            *) echo "Not a PR ($EVENT): nothing to check."; exit 0 ;;
+          esac
+          instr='(^|/)(AGENTS|CLAUDE|REVIEW)\.md$|(^|/)\.claude/|(^|/)\.agents/'
+          allowed='^(fe-harness|agent-harness|endpoint-harness|\.gitmodules)$'
+          changed=$(git diff --name-only --no-renames "$base" HEAD)
+          files=$(grep -Ev '^\.github/' <<<"$changed" | grep -E "$instr" || true)
+          if [ -z "$files" ]; then
+            echo "No agent-instruction files changed."
+            exit 0
+          fi
+          others=$(grep -vxF -f <(printf '%s\n' "$files") <<<"$changed" | grep -Ev "$allowed" || true)
+          {
+            echo "### agent-files"
+            echo "Agent-instruction files in this PR:"
+            while IFS= read -r f; do echo "- $f"; done <<<"$files"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$others" ]; then
+            echo "Only agent-instruction files changed: OK."
+            echo "Only agent-instruction files changed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo ""
+            echo "Other files in the same PR:"
+            while IFS= read -r f; do echo "- $f"; done <<<"$others"
+          } >> "$GITHUB_STEP_SUMMARY"
+          n=$(wc -l <<<"$others" | tr -d ' ')
+          echo "::error title=Split this PR::It changes agent-instruction files ($(tr '\n' ' ' <<<"$files")) and $n other file(s). Put instruction-file changes in their own PR, so they're reviewed on their own."
+          exit 1
+
+  # Only on an approval, a change request or a dismissal (the caller filters comment-only reviews).
+  # Its check is `<caller job> / rerun-on-review`, never one of the required scan names: the caller
+  # runs reviews under a job id other than `security-scans`. Every value from the event is untrusted
+  # and reaches the script through env.
+  rerun-on-review:
+    name: rerun-on-review
+    # Report-only checks don't read approvals, so a review changes nothing to re-run.
+    if: github.event_name == 'pull_request_review' && !inputs.funds_safety_report_only
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      actions: write # re-run the PR's security-scans run
+      pull-requests: read # the PR's current head
+    steps:
+      - name: Re-run the PR's security-scans run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          # The caller's workflow file (a reusable workflow sees its caller's workflow_ref).
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WAIT_MINUTES: '20'
+          # dependencies takes under a minute; funds-safety is re-run once it has finished.
+          JOB_WAIT_MINUTES: '4'
+          POLL_SECONDS: '30'
+        run: |
+          set -euo pipefail
+          by_hand="re-run the security-scans run of this PR's head commit (Actions tab, \"Re-run all jobs\") so funds-safety and dependencies see this review"
+          [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+            || { echo "::error::Unexpected event values (PR '$PR', head '$HEAD_SHA')."; exit 1; }
+          path=${WORKFLOW_REF#"$REPO"/}
+          path=${path%%@*}
+          [[ "$path" =~ ^\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$ ]] \
+            || { echo "::error::Can't tell the calling workflow from '$WORKFLOW_REF'."; exit 1; }
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::warning title=Re-run security-scans by hand::A fork PR's token is read-only. A maintainer should $by_hand."
+            exit 0
+          fi
+
+          # gh api, with a 403 (read-only token, or the caller didn't grant actions: write) told apart.
+          api() {
+            local err rc=0
+            err=$(mktemp)
+            out=$(gh api "$@" 2>"$err") || rc=$?
+            cat "$err" >&2
+            if [ "$rc" -ne 0 ] && grep -q '(HTTP 403)' "$err"; then
+              echo "::warning title=Re-run security-scans by hand::This run can't re-run workflows (HTTP 403; does the caller grant actions: write?). A maintainer should $by_hand."
+              exit 0
+            fi
+            rm -f "$err"
+            return "$rc"
+          }
+          still_head() {
+            api "repos/$REPO/pulls/$PR"
+            now=$(jq -r '.head.sha' <<<"$out")
+            if [ "$now" != "$HEAD_SHA" ]; then
+              echo "The PR moved on to $now: that push's own run judges it, and this review was of $HEAD_SHA."
+              exit 0
+            fi
+          }
+
+          still_head
+          # The newest pull_request run of the caller's own workflow file, for this head and this PR.
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while :; do
+            api "repos/$REPO/actions/workflows/${path##*/}/runs?event=pull_request&head_sha=$HEAD_SHA&per_page=50"
+            run=$(jq -c --arg path "$path" --arg sha "$HEAD_SHA" --argjson pr "$PR" '
+              [.workflow_runs[]
+                | select(.event == "pull_request" and .head_sha == $sha and (.path | split("@")[0]) == $path
+                         and any(.pull_requests[]?; .number == $pr))]
+              | max_by(.run_number) // empty' <<<"$out")
+            if [ -z "$run" ]; then
+              echo "::notice::No pull_request run of $path for $HEAD_SHA (a PR into a branch the caller doesn't scan?). Nothing to re-run."
+              exit 0
+            fi
+            id=$(jq -r '.id' <<<"$run")
+            status=$(jq -r '.status' <<<"$run")
+            url=$(jq -r '.html_url' <<<"$run")
+            [ "$status" = completed ] && break
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::$url is still $status after $WAIT_MINUTES minutes. Once it finishes, $by_hand."
+              exit 1
+            fi
+            echo "Waiting for $url ($status)."
+            sleep "$POLL_SECONDS"
+          done
+
+          # Re-check: a push while we waited makes this review moot, and re-running the old head's run
+          # would cancel the new push's run (they share the caller's concurrency group).
+          still_head
+          # Only the two jobs that read approvals, passing or failing alike: a dismissal or a change
+          # request must turn a passing funds-safety red again. The other four scans don't read
+          # reviews, so their results stand. Each re-run is a new attempt that keeps the other jobs'
+          # results in the same check suite. GitHub re-runs one job at a time, so dependencies (the
+          # short one) goes first and funds-safety once that attempt has finished.
+          # Sets job to the id of the latest attempt's job called `<caller job> / $1`, or empty. Not
+          # through $(…): api's 403 warning and exit must reach the step itself.
+          job_id() {
+            api "repos/$REPO/actions/runs/$id/jobs?filter=latest&per_page=100"
+            job=$(jq -r --arg n "$1" '[(.jobs // [])[] | select(.name == $n or (.name | endswith(" / " + $n)))][0].id // empty' <<<"$out")
+          }
+          job_id dependencies; dep=$job
+          job_id funds-safety; funds=$job
+          if [ -z "$dep" ] || [ -z "$funds" ]; then
+            # A caller on an older layout: re-run everything, as before.
+            echo "::notice::No dependencies or funds-safety job in $url; re-running the whole run."
+            api -X POST "repos/$REPO/actions/runs/$id/rerun"
+            echo "Re-ran $url for $HEAD_SHA."
+            echo "Re-ran [the PR's security-scans run]($url) for \`$HEAD_SHA\` after this review." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          api -X POST "repos/$REPO/actions/jobs/$dep/rerun"
+          echo "Re-ran dependencies in $url for $HEAD_SHA."
+          # Wait for the new attempt's dependencies job (a new job id) to finish. The run's own status
+          # can still read `completed` for a moment after the re-run request, and the new attempt lists
+          # only the job being re-run until it ends, so neither is a safe signal on its own.
+          deadline=$(( $(date +%s) + JOB_WAIT_MINUTES * 60 ))
+          while :; do
+            job_id dependencies
+            if [ -n "$job" ] && [ "$job" != "$dep" ]; then
+              api "repos/$REPO/actions/jobs/$job"
+              [ "$(jq -r '.status' <<<"$out")" = completed ] && break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::dependencies in $url hasn't finished re-running after $JOB_WAIT_MINUTES minutes. Once it finishes, $by_hand."
+              exit 1
+            fi
+            sleep "$POLL_SECONDS"
+          done
+          still_head
+          # funds-safety is in the new attempt only once that attempt is complete; until then it is the
+          # previous attempt's job, which is the one to re-run.
+          api "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100"
+          funds=$(jq -r '[(.jobs // [])[] | select(.name == "funds-safety" or (.name | endswith(" / funds-safety")))] | max_by(.id) | .id // empty' <<<"$out")
+          [ -n "$funds" ] || { echo "::error::No funds-safety job in $url after re-running dependencies. $by_hand."; exit 1; }
+          api -X POST "repos/$REPO/actions/jobs/$funds/rerun"
+          echo "Re-ran dependencies and funds-safety in $url for $HEAD_SHA."
+          echo "Re-ran \`dependencies\` and \`funds-safety\` in [the PR's security-scans run]($url) for \`$HEAD_SHA\` after this review." >> "$GITHUB_STEP_SUMMARY"
