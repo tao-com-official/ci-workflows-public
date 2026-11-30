@@ -1,43 +1,66 @@
 name: dependabot-only
 description: >-
-  Whether a pull request is Dependabot's alone and changes dependency files only, and the app's
-  Dependabot review stands in for this check (DEPENDABOT_READY_CHECKS names it, and its status on the
-  head is success), so the shared AI reviews can pass without calling Claude. No AI, no checkout. Called by claude-review.yml and security-review.yml pinned to a commit; not meant
-  for direct use.
+  Whether a pull request is Dependabot's, by its author (read from the API, never github.actor), and whether the app's
+  Dependabot review passed its head: every commit Dependabot's own, the `Dependabot review` status success, and a
+  schedule or dispatch run of the repo's Dependabot review caller on the default branch rated the head LOW or a devops
+  member's Accept run accepted it. The shared AI reviews never call Claude on a Dependabot PR: they pass or fail closed
+  on this alone. No AI, no checkout, no Claude token. Fails when it can't read what it needs. Called by claude-review.yml and
+  security-review.yml pinned to a commit; not meant for direct use.
 
 inputs:
   pr:
     description: The pull request number.
     required: true
   github_token:
-    description: Reads the PR, its commits, its files and the head's statuses.
+    description: Reads the PR, the head's statuses and, for the fallback, its reviews, runs and artifacts.
     required: true
-  check:
-    description: The required check this decides for, e.g. `claude-review / review`.
-    required: true
-  ready_checks:
+  review_workflow:
     description: >-
-      The app's DEPENDABOT_READY_CHECKS (comma-separated check names). The Dependabot review stands in
-      only for a check named here, as in the app's dependabot-review.yml. Empty: never.
+      The repo's Dependabot review caller file. A `Dependabot review` status counts only when a schedule or
+      workflow_dispatch run of this file on the default branch (its commit on the branch), in this repo, backs it: its result artifact for the
+      head (LOW), or its Accept job's log (an acceptance).
+    required: false
+    default: .github/workflows/dependabot-review.yml
+  fallback_approvers:
+    description: >-
+      Team slugs, comma-separated (e.g. devops), for repos with no Dependabot review (the public SDKs). The `Dependabot
+      review` status is then ignored: a Dependabot PR passes only with a current approval of its head from a
+      member of one of them and a clean `dependencies` scan of the head. Empty (the default): no fallback.
     required: false
     default: ''
-  wait_seconds:
-    description: How long to wait for the `Dependabot review` status to leave pending.
+  team_token:
+    description: A token that reads those teams' members (the CI reader app's). Without it nobody's approval counts.
     required: false
-    default: '600'
+    default: ''
+  scans_workflow:
+    description: The caller workflow file whose pull_request runs upload the `dependencies` verdict.
+    required: false
+    default: .github/workflows/security-scans.yml
 
 outputs:
-  only:
-    description: "'true' when the PR is Dependabot's alone and changes only dependency files."
-    value: ${{ steps.check.outputs.only }}
+  dependabot:
+    description: "'true' when Dependabot opened the PR (by login or user id): no AI review runs."
+    value: ${{ steps.check.outputs.dependabot }}
+  pass:
+    description: >-
+      'true' when it is Dependabot's (login and id), every commit is Dependabot's own, and the Dependabot review passed
+      the head (see above), or, with fallback_approvers (the status then ignored), a member of those teams approved the
+      head and its `dependencies` scan is clean.
+    value: ${{ steps.check.outputs.pass }}
+  state:
+    description: The head's `Dependabot review` status (success, failure, pending, error, none), or n/a.
+    value: ${{ steps.check.outputs.state }}
+  head_sha:
+    description: The PR's head commit, read with the rest.
+    value: ${{ steps.check.outputs.head_sha }}
   why:
-    description: Why it is or isn't, for the log.
+    description: Why, for the log and the check's message.
     value: ${{ steps.check.outputs.why }}
 
 runs:
   using: composite
   steps:
-    - name: Is this a Dependabot-only dependency PR?
+    - name: Is this a Dependabot PR, and did its Dependabot review pass?
       id: check
       shell: bash
       env:
@@ -45,7 +68,8 @@ runs:
         PR: ${{ inputs.pr }}
         REPO: ${{ github.repository }}
         ACTION_PATH: ${{ github.action_path }}
-        CHECK: ${{ inputs.check }}
-        READY_CHECKS: ${{ inputs.ready_checks }}
-        WAIT_SECONDS: ${{ inputs.wait_seconds }}
+        FALLBACK_APPROVERS: ${{ inputs.fallback_approvers }}
+        TEAM_TOKEN: ${{ inputs.team_token }}
+        SCANS_WORKFLOW: ${{ inputs.scans_workflow }}
+        REVIEW_WORKFLOW: ${{ inputs.review_workflow }}
       run: node "$ACTION_PATH/scripts/dependabot-only.mjs"
