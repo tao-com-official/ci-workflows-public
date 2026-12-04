@@ -17,6 +17,21 @@ inputs:
     description: (osv) osv-reporter's JSON output for the change.
     required: false
     default: ''
+  baseline_commit:
+    description: >-
+      (semgrep) Judge only the findings the change introduces against this commit (Semgrep's
+      --baseline-commit). Needs the commit in the checkout (fetch-depth 0). Empty scans the whole tree,
+      as security-scans does.
+    required: false
+    default: ''
+  ignores_from:
+    description: >-
+      (semgrep) Where the scan's ignores come from. `repo` (security-scans): the checkout's .semgrepignore
+      and nosemgrep comments count. `base` (security-gate): the baseline commit's .semgrepignore replaces
+      the checkout's, in a local commit, and nosemgrep comments are ignored, so a PR can't exclude its own
+      files or silence its own findings. `base` needs baseline_commit.
+    required: false
+    default: repo
 
 runs:
   using: composite
@@ -28,6 +43,8 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         EXCLUDES: ${{ inputs.exclude_rules }}
+        BASELINE: ${{ inputs.baseline_commit }}
+        IGNORES_FROM: ${{ inputs.ignores_from }}
         # The rule repos, by commit. Rules change only when a PR bumps these and semgrep-rules.txt
         # together (scripts/bump-semgrep-rules.sh), monthly.
         SEMGREP_RULES_SHA: a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2 # semgrep/semgrep-rules, 2026-11-19
@@ -38,6 +55,30 @@ runs:
         set -eu
         if [ -e "$CONFIG" ]; then
           echo "::error::$CONFIG is security-scans' own rule file; the repo can't have one."; exit 1
+        fi
+        case "$IGNORES_FROM" in
+          repo) ;;
+          base) [ -n "$BASELINE" ] || { echo "::error::scan-cutoffs: ignores_from base needs baseline_commit."; exit 1; } ;;
+          *) echo "::error::scan-cutoffs: ignores_from must be repo or base, not '$IGNORES_FROM'."; exit 1 ;;
+        esac
+        if [ -n "$BASELINE" ]; then
+          # The container runs as root over the runner's checkout.
+          git config --global --add safe.directory "$PWD"
+          git cat-file -e "$BASELINE^{commit}" || { echo "::error::The baseline commit $BASELINE isn't in the checkout (fetch-depth 0?)."; exit 1; }
+          # --baseline-commit refuses a dirty tree: keep the rule file below out of git status.
+          mkdir -p .git/info && echo "/$CONFIG" >> .git/info/exclude
+        fi
+        if [ "$IGNORES_FROM" = base ]; then
+          # The PR's .semgrepignore could exclude its own files: the base's replaces it (or none, so
+          # Semgrep's defaults apply), in a local commit, since baseline mode needs a clean tree. Nothing
+          # is pushed (the checkout keeps no credentials).
+          git rm -q --cached --ignore-unmatch .semgrepignore
+          rm -f .semgrepignore
+          if git cat-file -e "$BASELINE:.semgrepignore" 2>/dev/null; then
+            git show "$BASELINE:.semgrepignore" > .semgrepignore
+            git add -f .semgrepignore
+          fi
+          git -c user.name=security-gate -c user.email=security-gate@invalid commit -q --allow-empty -m 'security-gate: the base commit ignore file'
         fi
         # Outside the workspace, so nothing a PR adds there can be mistaken for (or removed with) the rules.
         fetch() {
@@ -58,6 +99,8 @@ runs:
         set -- semgrep scan --config "$CONFIG" --exclude "$CONFIG" --metrics off --quiet \
           --json-output "$RUNNER_TEMP/semgrep.json"
         for r in $EXCLUDES; do set -- "$@" --exclude-rule "$r"; done
+        if [ -n "$BASELINE" ]; then set -- "$@" --baseline-commit "$BASELINE"; fi
+        if [ "$IGNORES_FROM" = base ]; then set -- "$@" --disable-nosem; fi
         # The target explicitly: without one, a relative --config is looked up from the git root.
         "$@" .
         rm -f "$CONFIG"
