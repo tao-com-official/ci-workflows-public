@@ -20,11 +20,13 @@ name: security-review
 # current approval of its head from a member of those teams and a clean `dependencies` (osv) scan of
 # the head.
 #
-# Staged gate: the security review runs once the code review of the head SHA has no open Important
-# findings, or at once when the PR has the label `ai:security-now` or its path floor is High.
-# Until then the check FAILS with "Waits for the code review to pass". It never skips, because a
-# skipped required check counts as passed. The merge queue passes straight through: the PR was
-# reviewed before it queued.
+# The security review never waits for the code review to be clean (v0.8.0, owner decision of 1 Dec
+# 2026): it runs on every PR push that isn't Low risk, and at once on a Low one with the label
+# `ai:security-now`. A Low risk PR (all paths Low, the classifier agreed, nothing blocking from
+# funds-safety or dependencies) passes without a review and records that in the meta as
+# `skipped: low`, which is the only thing the risk gate (v0.11.0) accepts in place of a review. The
+# job never skips, because a skipped required check counts as passed. The merge queue passes straight
+# through: the PR was reviewed before it queued.
 #
 # Findings post as inline threads that start with <!-- ai-review:security --> and
 # **Security (S1 · …):**. The risk gate counts a Security thread resolved by the author, or by
@@ -69,22 +71,22 @@ on:
         type: string
         default: ''
       # Standalone: for callers that don't run the code review (the public SDKs). The security
-      # review then runs at once on every PR push, and the review_* inputs are ignored.
+      # review then runs on every PR push, Low risk or not, and the review_* inputs are ignored.
       standalone:
-        description: Run without waiting for a code review in the same caller.
+        description: Run without a code review in the same caller (no tier, so no Low risk skip).
         type: boolean
         default: false
       # From the code review job in the same caller: `needs.claude-review.result` and its outputs.
       review_result:
-        description: The code review job's result (success, failure, cancelled or skipped). Required unless standalone.
+        description: Unused since v0.8.0 (the review no longer waits for the code review); still declared so a caller that passes it keeps working.
         type: string
         default: ''
       review_commit_sha:
-        description: The head SHA the code review covered (its commit_sha output).
+        description: Unused since v0.8.0; still declared so a caller that passes it keeps working.
         type: string
         default: ''
       review_important:
-        description: Open Important findings in that code review (its important output).
+        description: Unused since v0.8.0; still declared so a caller that passes it keeps working.
         type: string
         default: ''
       review_tier:
@@ -92,7 +94,7 @@ on:
         type: string
         default: ''
       label:
-        description: The label that starts the security review before the code review is clean.
+        description: The label that runs the security review on a Low risk PR.
         type: string
         default: ai:security-now
       review_label:
@@ -278,7 +280,7 @@ jobs:
       - name: Dependabot PR?
         id: dependabot
         if: github.event_name != 'merge_group' && steps.pr.outputs.number != ''
-        uses: tao-com-official/ci-workflows-public/.github/actions/dependabot-only@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.7.0
+        uses: tao-com-official/ci-workflows-public/.github/actions/dependabot-only@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.8.0
         with:
           pr: ${{ steps.pr.outputs.number }}
           github_token: ${{ github.token }}
@@ -288,17 +290,15 @@ jobs:
           scans_workflow: ${{ inputs.scans_workflow }}
 
       # The classifier's verdict for the head SHA, read only where a Low result could skip this
-      # review: a push whose code review passed on the head with no Important findings, on a Low
-      # path floor, without the label. Low means the verdict says floor low, tier low and no person
-      # needed; review_tier alone isn't enough (the caller passes it, and it omits the gate's
-      # built-in High paths and a rename's old path). The artifact can lag the classify job, so it's
-      # looked for for up to 2 minutes; still missing, the review runs.
+      # review: a push on a Low path floor, without the label. Low means the verdict says floor low,
+      # tier low and no person needed; review_tier alone isn't enough (the caller passes it, and it
+      # omits the gate's built-in High paths and a rename's old path). The artifact can lag the
+      # classify job, so it's looked for for up to 2 minutes; still missing, the review runs.
       - name: Read the classifier verdict
         id: classifier
         if: >-
           github.event_name == 'pull_request' && inputs.review_tier == 'Low' &&
-          inputs.review_result == 'success' && inputs.review_commit_sha == steps.pr.outputs.head_sha &&
-          inputs.review_important == '0' && steps.pr.outputs.labelled != 'true' &&
+          inputs.standalone != true && steps.pr.outputs.labelled != 'true' &&
           steps.dependabot.outputs.dependabot != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -364,9 +364,6 @@ jobs:
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           LABELLED: ${{ steps.pr.outputs.labelled }}
           LABEL: ${{ inputs.label }}
-          REVIEW_RESULT: ${{ inputs.review_result }}
-          REVIEW_SHA: ${{ inputs.review_commit_sha }}
-          REVIEW_IMPORTANT: ${{ inputs.review_important }}
           REVIEW_TIER: ${{ inputs.review_tier }}
           STANDALONE: ${{ inputs.standalone }}
           CROSS_REPO: ${{ steps.pr.outputs.cross_repo }}
@@ -398,7 +395,7 @@ jobs:
               exit 1
             fi
             if [ "${DEPENDABOT_PASS:-}" = true ]; then
-              echo "dependabot=true" >> "$GITHUB_OUTPUT"
+              echo "skipped=dependabot" >> "$GITHUB_OUTPUT"
               pass "Left to the Dependabot review: ${DEPENDABOT_WHY:-passed}. The AI security review doesn't run on Dependabot PRs."
             fi
             echo "::error title=Dependabot PR: waiting for the Dependabot review::${DEPENDABOT_WHY:-no Dependabot review}."
@@ -408,41 +405,34 @@ jobs:
             echo "::error title=No security review without the Claude token::This run has no CLAUDE_CODE_OAUTH_TOKEN, as on a pull request from a fork. A maintainer must push the branch into this repository (or re-run it there) to get a security review."
             exit 1
           fi
-          why=""
+          # Low risk: all paths Low and the classifier agreed for this SHA, with no blocking funds-safety
+          # or dependencies finding. A request or the label always runs the review. The skip is recorded
+          # in the security meta (below): the risk gate (v0.11.0) lets a Low PR go without a review only
+          # on that record.
+          if [ "$EVENT" = pull_request ] && [ "${CLASSIFIER_LOW:-}" = true ] && [ "$LABELLED" != true ] && [ "$STANDALONE" != true ] \
+             && [ "$REVIEW_TIER" = Low ]; then
+            echo "skipped=low" >> "$GITHUB_OUTPUT"
+            pass "No security review: ${HEAD_SHA:0:7} is Low risk (all paths Low, classifier agreed). Add the label $LABEL to run one."
+          fi
+          # The review never waits for the code review (v0.8.0): the code review's findings are its own
+          # threads, and the risk gate needs this review whatever they say.
           if [ "$STANDALONE" = true ]; then why="it runs standalone, with no code review in this caller"
           elif [ "$LABELLED" = true ]; then why="the PR has the label $LABEL"
           elif [ "$REVIEW_TIER" = High ]; then why="the path floor is High"
-          elif [ "$REVIEW_RESULT" = success ] && [ "$REVIEW_SHA" = "$HEAD_SHA" ] && [ "$REVIEW_IMPORTANT" = 0 ]; then
-            why="the code review of ${HEAD_SHA:0:7} has no open Important findings"
+          else why="${HEAD_SHA:0:7} isn't Low risk"
           fi
-          # Low risk: all paths Low and the classifier agreed for this SHA. Only where the review was
-          # about to run because the code review passed; a request or the label always runs it.
-          if [ "$EVENT" = pull_request ] && [ "${CLASSIFIER_LOW:-}" = true ] && [ "$LABELLED" != true ] && [ "$STANDALONE" != true ] \
-             && [ "$REVIEW_TIER" = Low ] && [ "$why" = "the code review of ${HEAD_SHA:0:7} has no open Important findings" ]; then
-            pass "No security review: ${HEAD_SHA:0:7} is Low risk (all paths Low, classifier agreed). Add the label $LABEL to run one."
-          fi
-          if [ -n "$why" ]; then
-            echo "Running the security review: $why."
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$REVIEW_RESULT" != success ]; then
-            wait="the code review didn't finish (result: ${REVIEW_RESULT:-none})"
-          elif [ "$REVIEW_SHA" != "$HEAD_SHA" ]; then
-            wait="the code review covered ${REVIEW_SHA:0:7}, not the head ${HEAD_SHA:0:7}"
-          else
-            wait="the code review of ${HEAD_SHA:0:7} has ${REVIEW_IMPORTANT:-?} open Important finding(s)"
-          fi
-          echo "::error title=Waits for the code review to pass::The security review hasn't run: $wait. It runs once the code review has no open Important findings, or at once if someone adds the label $LABEL."
-          exit 1
+          echo "Running the security review: $why."
+          echo "run=true" >> "$GITHUB_OUTPUT"
 
-      # The meta the risk gate reads for a Dependabot PR whose Dependabot review passed: marked
-      # `skipped: dependabot`, stamped with the head, the PR and its base from GitHub (Find the PR), no
-      # model. The gate (v0.6.0) honours it only for a Dependabot PR, and on High and Critical then asks
-      # for a critical approver instead of a clean AI security review.
-      - name: Record the Dependabot review in the security meta
-        if: steps.gate.outputs.dependabot == 'true'
+      # The meta the risk gate reads when no review ran, stamped with the head, the PR and its base from
+      # GitHub (Find the PR), no model. `skipped: dependabot`: a Dependabot PR whose Dependabot review
+      # passed; the gate (v0.6.0) honours it only for a Dependabot PR and then asks for a trusted-team
+      # approval. `skipped: low` (v0.8.0): a Low risk PR; the gate (v0.11.0) honours it only when its own
+      # tier is Low too, and without it a Low PR needs the review like any other.
+      - name: Record the skip in the security meta
+        if: steps.gate.outputs.skipped != ''
         env:
+          SKIPPED: ${{ steps.gate.outputs.skipped }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           PR: ${{ steps.pr.outputs.number }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
@@ -450,11 +440,11 @@ jobs:
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] \
             || { echo "::error::No PR number, head or base commit to stamp the meta with."; exit 1; }
-          jq -n --arg head "$HEAD_SHA" --argjson pr "$PR" --arg base "$BASE_SHA" \
-            '{skipped: "dependabot", commit_id: $head, pr: $pr, base_sha: $base, model: null, important: 0, nits: 0, coverage: "none", open: []}' > security-meta.json
+          jq -n --arg skipped "$SKIPPED" --arg head "$HEAD_SHA" --argjson pr "$PR" --arg base "$BASE_SHA" \
+            '{skipped: $skipped, commit_id: $head, pr: $pr, base_sha: $base, model: null, important: 0, nits: 0, coverage: "none", open: []}' > security-meta.json
 
-      - name: Upload the Dependabot security meta
-        if: steps.gate.outputs.dependabot == 'true'
+      - name: Upload the skip's security meta
+        if: steps.gate.outputs.skipped != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ai-review-security-meta-${{ steps.pr.outputs.head_sha }}
@@ -532,9 +522,10 @@ jobs:
 
           # A re-run on a head SHA this reviewer already covered (a label added, a re-run) reuses
           # that review instead of posting another, unless it was stamped for another PR or base (a
-          # retarget): the risk gate reads only a meta for this PR and its current base.
+          # retarget): the risk gate reads only a meta for this PR and its current base. A skip's
+          # record (`skipped`) is no review: this run was asked for one, so it reviews.
           if [ -n "$last_sha" ] && [ "$last_sha" = "$HEAD_SHA" ] && prev_meta "$HEAD_SHA" \
-             && jq -e --argjson pr "$PR" --arg base "$BASE_SHA" '.pr == $pr and .base_sha == $base' prev-meta/security-meta.json > /dev/null; then
+             && jq -e --argjson pr "$PR" --arg base "$BASE_SHA" '.pr == $pr and .base_sha == $base and (.skipped // null) == null' prev-meta/security-meta.json > /dev/null; then
             cp prev-meta/security-meta.json security-meta.json
             rm -rf prev-meta prev-meta.zip
             echo "Security review of ${HEAD_SHA:0:7} already posted; reusing it."
@@ -628,7 +619,7 @@ jobs:
       - name: Security review
         id: review
         if: steps.gate.outputs.run == 'true' && steps.fetch.outputs.reuse == 'false'
-        uses: tao-com-official/ci-workflows-public/.github/actions/security-review@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.7.0
+        uses: tao-com-official/ci-workflows-public/.github/actions/security-review@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.8.0
         with:
           allowed_bots: ${{ inputs.allowed_bots }}
           reviewer: security
