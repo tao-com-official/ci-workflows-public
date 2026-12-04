@@ -1,18 +1,18 @@
 {
   "source": "tao-com-official/ci-workflows",
   "security_review": {
-    "ref": "security-review-v0.7.0",
-    "commit": "0e40941a1f60712964d948e95f4979a077b788a6",
+    "ref": "security-review-v0.8.0",
+    "commit": "9c4e7916a7a132e0264a73ab189b72e1f7f5a969",
     "action_commit": "59531ed7a4a10cba8b5589e7c341c42b723a6cda",
     "public_action_commit": "33a8e9e02d21e8e94ba952edafa2db917c429a33"
   },
   "security_scans": {
-    "ref": "security-scans-v0.7.0",
-    "commit": "d56e5a1a7f4f138c991cf141d4818b71f31b3805",
+    "ref": "security-scans-v0.8.4",
+    "commit": "054fcf545b6a33011e08dfb7fed8635b36100ed6",
     "funds_safety_action_commit": "132d985e9a1ae438aa61301ba34887ccfbac888b",
     "public_funds_safety_action_commit": "33a8e9e02d21e8e94ba952edafa2db917c429a33",
-    "scan_cutoffs_action_commit": "701cb30444fffddc73cf460a9acb1257f30a35c8",
-    "public_scan_cutoffs_action_commit": "33a8e9e02d21e8e94ba952edafa2db917c429a33"
+    "scan_cutoffs_action_commit": "98f301ccc04107adadf1757206087a38720613cc",
+    "public_scan_cutoffs_action_commit": "1a09b9572b352752ca0baeb1f091b2aa896c6ea9"
   },
   "files": {
     ".github/actions/dependabot-only/action.yml": "f5d1ecd23f47f9a69661c54ebfbdc3166ffec3d10c751f4d5eb729543b5fc1be",
@@ -28,7 +28,7 @@
     ".github/actions/funds-safety/scripts/lavamoat.mjs": "c9f5bbdb4ac437c918709d62897030cbb6280857468b799d2d828b5097eccf89",
     ".github/actions/funds-safety/scripts/lockfiles.mjs": "ead419601fcdf6422f6162c2647db741d3a0a65501bbd42e39df7d1663332bbb",
     ".github/actions/funds-safety/semgrepignore": "d402733a14f62a0def87088e52f684a4b1763adbd139195bcaccd0d34914f4cb",
-    ".github/actions/scan-cutoffs/action.yml": "605cacd54bd728b746482c139d5a35aa769dd589334d8e7cd9f55985792af635",
+    ".github/actions/scan-cutoffs/action.yml": "8746390aa22c0b20acb8a230c6f2a786b4dcbd59f9b244ad8c93a0ebecd6041f",
     ".github/actions/scan-cutoffs/build-semgrep-rules.py": "567f8e7ae7da1c67789c680fe2e32b107be94b9a0f9a107aef47a585d28e5a19",
     ".github/actions/scan-cutoffs/osv-cutoff.mjs": "20e5e43cc0877a7d991b0860365727ac74df48611b3cb8f0d102fcc0b0a165ed",
     ".github/actions/scan-cutoffs/semgrep-always-block.txt": "9cd2f319cdb18af8f86474a3480d1b881ba0c34a9b128f1e97d2bdc718b953bc",
@@ -50,7 +50,7 @@
     ".github/actions/security-review/scripts/render-prompt.mjs": "4b50e351e2122b806c862138d0303eb2e9c655f4e1e5d7ca8df372c360855a77",
     ".github/actions/security-review/scripts/review-mode.mjs": "566cf86c8b8c2de2a680de0ecb3f5cadbe05d42865a4cc7fd35ef20976e6142a",
     ".github/actions/security-review/scripts/select-checklists.mjs": "3f83390883a99f89df348064abca5742f06601d6af928ef8a30f1596aa8ca6d9",
-    ".github/workflows/security-review.yml": "9536c9e57e6ae2937b38a26b10d9e8e38873ec5062b80ad8be50e7d9548ddd89",
-    ".github/workflows/security-scans.yml": "39542c4fa037b70acec6ca0ac045de0cd90c389979be75eb6f30dbdb39f70633"
+    ".github/workflows/security-review.yml": "4d5279d8dcd961f73614fcef01c8689638668d40a663c59b10c93b7a1eb9bd3c",
+    ".github/workflows/security-scans.yml": "d773cc096bb7de52cb09165ba0d88644fddb9d330b4e87445aa5c328153df0bd"
   }
 }
