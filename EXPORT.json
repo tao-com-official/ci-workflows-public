@@ -1,8 +1,8 @@
 {
   "source": "tao-com-official/ci-workflows",
   "security_review": {
-    "ref": "security-review-v0.8.0",
-    "commit": "9c4e7916a7a132e0264a73ab189b72e1f7f5a969",
+    "ref": "security-review-v0.9.0",
+    "commit": "631f6e97b72bdb1688a08048466f1edd930bc84a",
     "action_commit": "59531ed7a4a10cba8b5589e7c341c42b723a6cda",
     "public_action_commit": "33a8e9e02d21e8e94ba952edafa2db917c429a33"
   },
@@ -50,7 +50,7 @@
     ".github/actions/security-review/scripts/render-prompt.mjs": "4b50e351e2122b806c862138d0303eb2e9c655f4e1e5d7ca8df372c360855a77",
     ".github/actions/security-review/scripts/review-mode.mjs": "566cf86c8b8c2de2a680de0ecb3f5cadbe05d42865a4cc7fd35ef20976e6142a",
     ".github/actions/security-review/scripts/select-checklists.mjs": "3f83390883a99f89df348064abca5742f06601d6af928ef8a30f1596aa8ca6d9",
-    ".github/workflows/security-review.yml": "4d5279d8dcd961f73614fcef01c8689638668d40a663c59b10c93b7a1eb9bd3c",
+    ".github/workflows/security-review.yml": "a3fdf5965e07c58e02f58ffc5f07a1baee5b8e5030778dfb6dbaf274bf8f95a3",
     ".github/workflows/security-scans.yml": "d773cc096bb7de52cb09165ba0d88644fddb9d330b4e87445aa5c328153df0bd"
   }
 }
