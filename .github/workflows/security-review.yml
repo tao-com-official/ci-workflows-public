@@ -146,8 +146,10 @@ on:
         description: >-
           Bot accounts, comma-separated, whose PRs are reviewed. claude-code-action refuses every
           other non-human actor, so a PR opened by an app no one listed gets no review (a red check).
+          tao-dependabot-app[bot] opens the dependabot-sync PRs (dependabot/README.md). A Dependabot
+          PR never reaches Claude whatever this says: the Dependabot review decides it.
         type: string
-        default: dependabot[bot]
+        default: dependabot[bot],tao-dependabot-app[bot]
       dependabot_review_workflow:
         description: >-
           The repo's Dependabot review caller file. A Dependabot PR's `Dependabot review` status counts
@@ -280,7 +282,7 @@ jobs:
       - name: Dependabot PR?
         id: dependabot
         if: github.event_name != 'merge_group' && steps.pr.outputs.number != ''
-        uses: tao-com-official/ci-workflows-public/.github/actions/dependabot-only@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.8.0
+        uses: tao-com-official/ci-workflows-public/.github/actions/dependabot-only@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.9.0
         with:
           pr: ${{ steps.pr.outputs.number }}
           github_token: ${{ github.token }}
@@ -619,7 +621,7 @@ jobs:
       - name: Security review
         id: review
         if: steps.gate.outputs.run == 'true' && steps.fetch.outputs.reuse == 'false'
-        uses: tao-com-official/ci-workflows-public/.github/actions/security-review@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.8.0
+        uses: tao-com-official/ci-workflows-public/.github/actions/security-review@33a8e9e02d21e8e94ba952edafa2db917c429a33 # exported from ci-workflows security-review-v0.9.0
         with:
           allowed_bots: ${{ inputs.allowed_bots }}
           reviewer: security
