@@ -1,0 +1,26 @@
+name: pr-diff
+description: >-
+  The script that fetches a pull request's diff for the AI reviews (claude-review.yml, security-review.yml):
+  scripts/pr-diff.sh. This step only puts it on the job: it outputs `dir`, the folder it is in, and the reviews'
+  fetch step runs it with bash. It asks GitHub's diff API first; when the API refuses the PR as too large
+  (HTTP 406, over 20,000 lines) it builds the diff with git (merge base of the live base branch and the PR head,
+  as the API does), so a large PR still gets reviewed. Needs gh and git on PATH (the checkout is the PR head).
+
+outputs:
+  dir:
+    description: The folder with pr-diff.sh.
+    value: ${{ steps.dir.outputs.dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Locate the PR diff script
+      id: dir
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        for tool in gh git; do
+          command -v "$tool" >/dev/null 2>&1 || { echo "::error::pr-diff: $tool is not on PATH."; exit 1; }
+        done
+        echo "dir=$ACTION_PATH/scripts" >> "$GITHUB_OUTPUT"
